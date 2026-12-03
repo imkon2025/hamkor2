@@ -8,6 +8,7 @@ import {
   executeSuperAdminAction,
   recordCenterBillingUpdate,
   runSuperAdminAiChat,
+  toApiErrorResponse,
   verifySuperAdminFromAuthHeader,
 } from './server/superAiEngine.ts';
 import type { ChatTurnInput, ExecuteActionRequest, SubscriptionPlan } from './server/superAiEngine.ts';
@@ -58,8 +59,8 @@ async function startServer(): Promise<void> {
       const snapshot = await buildPlatformSnapshot(admin.idToken);
       res.json({ snapshot });
     } catch (err) {
-      const status = getErrorStatus(err);
-      res.status(status).json({ error: getErrorMessage(err) });
+      const failure = toApiErrorResponse(err, req.path);
+      res.status(failure.status).json({ error: failure.error });
     }
   });
 
@@ -113,8 +114,8 @@ async function startServer(): Promise<void> {
         snapshotGeneratedAt: snapshot.generatedAt,
       });
     } catch (err) {
-      const status = getErrorStatus(err);
-      res.status(status).json({ error: getErrorMessage(err) });
+      const failure = toApiErrorResponse(err, req.path);
+      res.status(failure.status).json({ error: failure.error });
     }
   });
 
@@ -131,8 +132,8 @@ async function startServer(): Promise<void> {
       const result = await executeSuperAdminAction(admin, body);
       res.json(result);
     } catch (err) {
-      const status = getErrorStatus(err);
-      res.status(status).json({ error: getErrorMessage(err) });
+      const failure = toApiErrorResponse(err, req.path);
+      res.status(failure.status).json({ error: failure.error });
     }
   });
 
@@ -169,8 +170,8 @@ async function startServer(): Promise<void> {
 
       res.json(result);
     } catch (err) {
-      const status = getErrorStatus(err);
-      res.status(status).json({ error: getErrorMessage(err) });
+      const failure = toApiErrorResponse(err, req.path);
+      res.status(failure.status).json({ error: failure.error });
     }
   });
 
