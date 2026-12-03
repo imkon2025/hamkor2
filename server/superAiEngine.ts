@@ -29,6 +29,11 @@ interface FirebaseAppletConfig {
 }
 
 function loadFirebaseConfig(): FirebaseAppletConfig {
+  const envProjectId = process.env.FIREBASE_PROJECT_ID;
+  const envDatabaseId = process.env.FIRESTORE_DATABASE_ID;
+  if (envProjectId && envDatabaseId) {
+    return { projectId: envProjectId, firestoreDatabaseId: envDatabaseId };
+  }
   const raw = fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf-8');
   const parsed = JSON.parse(raw) as Partial<FirebaseAppletConfig>;
   if (!parsed.projectId || !parsed.firestoreDatabaseId) {
@@ -358,8 +363,9 @@ export async function verifySuperAdminFromAuthHeader(
   try {
     verified = await verifyFirebaseIdToken(rawToken);
   } catch (err) {
+    console.warn('[super-ai] ID token verification failed:', redactSecrets(err instanceof Error ? err.message : String(err)));
     throw Object.assign(
-      new Error(err instanceof Error ? err.message : 'Invalid authentication token.'),
+      new Error('Invalid or expired authentication token. Please sign in again.'),
       { httpStatus: 401 }
     );
   }
@@ -1115,6 +1121,118 @@ export interface SuperAiChatResponse {
   } | null;
 }
 
+// ---------------------------------------------------------------------------
+// Safe error handling (user-friendly message to client, technical details to server log)
+// ---------------------------------------------------------------------------
+
+type AiErrorKind = 'quota' | 'auth' | 'model' | 'unavailable' | 'bad_response' | 'unknown';
+
+const AI_ERROR_MESSAGES: Record<'tj' | 'ru' | 'en', Record<AiErrorKind, string>> = {
+  ru: {
+    quota: 'Лимит запросов к Gemini временно исчерпан. Повторите попытку через минуту.',
+    auth: 'Gemini отклонил запрос: проверьте ключ GEMINI_API_KEY и его права на сервере.',
+    model: 'Модель Gemini недоступна или имеет неверное название. Проверьте настройки модели.',
+    unavailable: 'Сервис Gemini временно недоступен или не ответил вовремя. Повторите попытку позже.',
+    bad_response: 'ИИ вернул некорректный ответ. Повторите запрос.',
+    unknown: 'Не удалось получить ответ ИИ. Подробности записаны в журнал сервера.',
+  },
+  tj: {
+    quota: 'Маҳдудияти дархостҳо ба Gemini муваққатан тамом шуд. Баъд аз як дақиқа аз нав кӯшед.',
+    auth: 'Gemini дархостро рад кард: калиди GEMINI_API_KEY ва ҳуқуқҳои онро дар сервер санҷед.',
+    model: 'Модели Gemini дастнорас аст ё номаш нодуруст аст. Танзимоти моделро санҷед.',
+    unavailable: 'Хидмати Gemini муваққатан дастнорас аст ё саривақт ҷавоб надод. Баъдтар аз нав кӯшед.',
+    bad_response: 'ИИ ҷавоби нодуруст баргардонд. Дархостро такрор кунед.',
+    unknown: 'Ҷавоби ИИ гирифта нашуд. Тафсилот дар журнали сервер сабт шуд.',
+  },
+  en: {
+    quota: 'The Gemini request limit is temporarily exhausted. Please try again in a minute.',
+    auth: 'Gemini rejected the request: check the GEMINI_API_KEY value and its permissions on the server.',
+    model: 'The Gemini model is unavailable or has an incorrect name. Check the model setting.',
+    unavailable: 'The Gemini service is temporarily unavailable or timed out. Please try again later.',
+    bad_response: 'The AI returned an invalid response. Please repeat the request.',
+    unknown: 'Could not get an AI response. Details were written to the server log.',
+  },
+};
+
+export function redactSecrets(text: string): string {
+  let out = text;
+  const key = process.env.GEMINI_API_KEY;
+  if (key) out = out.split(key).join('[REDACTED]');
+  return out
+    .replace(/AIza[0-9A-Za-z_\-]{20,}/g, '[REDACTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/g, 'Bearer [REDACTED]')
+    .slice(0, 1500);
+}
+
+export function classifyGeminiError(err: unknown): { kind: AiErrorKind; status: number; technical: string } {
+  const e = (typeof err === 'object' && err !== null ? err : {}) as {
+    status?: unknown;
+    code?: unknown;
+    name?: unknown;
+    message?: unknown;
+  };
+  const message = typeof e.message === 'string' ? e.message : String(err);
+  const lower = message.toLowerCase();
+  const rawStatus = Number(e.status ?? e.code);
+  const status = Number.isInteger(rawStatus) ? rawStatus : 0;
+  const technical = redactSecrets(`${String(e.name ?? 'Error')} status=${status || 'n/a'}: ${message}`);
+
+  if (status === 429 || lower.includes('resource_exhausted') || lower.includes('quota') || lower.includes('rate limit')) {
+    return { kind: 'quota', status: 429, technical };
+  }
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('api key') ||
+    lower.includes('api_key') ||
+    lower.includes('permission_denied') ||
+    lower.includes('unauthenticated')
+  ) {
+    return { kind: 'auth', status: 502, technical };
+  }
+  if (status === 404 || lower.includes('not found') || lower.includes('is not supported')) {
+    return { kind: 'model', status: 502, technical };
+  }
+  if (
+    status >= 500 ||
+    status === 408 ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('fetch failed') ||
+    lower.includes('econnreset') ||
+    lower.includes('enotfound') ||
+    lower.includes('unavailable') ||
+    e.name === 'AbortError'
+  ) {
+    return { kind: 'unavailable', status: 503, technical };
+  }
+  return { kind: 'unknown', status: 502, technical };
+}
+
+function buildAiError(kind: AiErrorKind, status: number, language: 'tj' | 'ru' | 'en'): Error {
+  return Object.assign(new Error(AI_ERROR_MESSAGES[language][kind]), { httpStatus: status, aiErrorKind: kind });
+}
+
+/**
+ * Converts any thrown error into a safe API response.
+ * Errors created by this module (with httpStatus) keep their (safe) message.
+ * Unexpected errors are logged with full details on the server and replaced
+ * by a generic message so internals/tokens are never leaked to the browser.
+ */
+export function toApiErrorResponse(err: unknown, route: string): { status: number; error: string } {
+  if (typeof err === 'object' && err !== null && 'httpStatus' in err) {
+    const status = Number((err as { httpStatus: unknown }).httpStatus);
+    if (Number.isInteger(status) && status >= 400 && status < 600) {
+      if (status >= 500) {
+        console.error(`[super-ai] ${route} failed (${status}):`, redactSecrets(err instanceof Error ? err.message : String(err)));
+      }
+      return { status, error: err instanceof Error ? err.message : 'Request failed.' };
+    }
+  }
+  console.error(`[super-ai] ${route} unexpected error:`, redactSecrets(err instanceof Error ? `${err.name}: ${err.message}` : String(err)));
+  return { status: 500, error: 'Internal server error. Details were written to the server log.' };
+}
+
 export async function runSuperAdminAiChat(params: {
   snapshot: PlatformSnapshot;
   message: string;
@@ -1186,8 +1304,10 @@ STRICT RULES:
 
   const promptText = `PLATFORM_DATA_JSON:\n${JSON.stringify(compactContext)}\n\nSUPER_ADMIN_REQUEST:\n${params.message}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  let response: Awaited<ReturnType<typeof ai.models.generateContent>>;
+  try {
+    response = await ai.models.generateContent({
+    model: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
     contents: [...historyContents, { role: 'user', parts: [{ text: promptText }] }],
     config: {
       systemInstruction,
@@ -1328,14 +1448,24 @@ STRICT RULES:
       },
     },
   });
+  } catch (err) {
+    const info = classifyGeminiError(err);
+    console.error('[super-ai] Gemini request failed:', info.technical);
+    throw buildAiError(info.kind, info.status, params.language);
+  }
 
   const rawText = (response.text || '').trim();
   if (!rawText) {
-    throw new Error('Empty response returned from Gemini model.');
+    console.error('[super-ai] Gemini returned an empty response.');
+    throw buildAiError('bad_response', 502, params.language);
   }
 
-  const parsed = JSON.parse(rawText) as SuperAiChatResponse;
-  return parsed;
+  try {
+    return JSON.parse(rawText) as SuperAiChatResponse;
+  } catch {
+    console.error('[super-ai] Gemini returned invalid JSON:', redactSecrets(rawText.slice(0, 300)));
+    throw buildAiError('bad_response', 502, params.language);
+  }
 }
 
 // ---------------------------------------------------------------------------
