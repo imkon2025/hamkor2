@@ -35,6 +35,9 @@ import { AdminPanel } from './components/AdminPanel';
 import { TeacherPanel } from './components/TeacherPanel';
 import { StudentPanel } from './components/StudentPanel';
 
+// Set to true to require TOTP 2FA for Super Admin (needs Identity Platform TOTP enabled).
+const MFA_REQUIRED = false as boolean;
+
 function AppShell() {
   const { t, syncLanguageFromProfile } = useTranslation();
       const isSuperRoute =
@@ -436,7 +439,7 @@ function AppShell() {
   // Mandatory 2FA (TOTP) for Super Admin on /super
   if (userAccount.role === 'super_admin') {
     const enrolledFactors = multiFactor(firebaseUser).enrolledFactors || [];
-    if (false && enrolledFactors.length === 0 && !mfaEnrolledOverride) {
+    if (MFA_REQUIRED && enrolledFactors.length === 0 && !mfaEnrolledOverride) {
       return (
         <SuperAdminTotpEnrollView
           firebaseUser={firebaseUser}
