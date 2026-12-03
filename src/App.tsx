@@ -37,10 +37,11 @@ import { StudentPanel } from './components/StudentPanel';
 
 function AppShell() {
   const { t, syncLanguageFromProfile } = useTranslation();
-  const isSuperRoute =
+      const isSuperRoute =
     typeof window !== 'undefined' &&
-    (window.location.pathname === '/super' || window.location.pathname === '/super/');
-
+    (window.location.hostname.startsWith('hamkor-admin') ||
+      window.location.pathname === '/super' ||
+      window.location.pathname === '/super/');
   const [isDark, setIsDark] = useState<boolean>(() => {
     const saved = localStorage.getItem('ca_theme');
     return saved === 'dark';
